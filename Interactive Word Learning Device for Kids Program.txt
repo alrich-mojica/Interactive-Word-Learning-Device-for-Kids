@@ -1,0 +1,650 @@
+﻿#include <SPI.h>
+#include <MFRC522.h>
+#include <TFT_eSPI.h>
+#include <YX5300_ESP32.h>
+
+#define RFID_SS 5
+#define RFID_RST 22
+#define RX 16
+#define TX 17
+#define K1 27
+#define K2 26
+#define K3 25
+
+MFRC522 rfid(RFID_SS, RFID_RST);
+TFT_eSPI tft = TFT_eSPI();
+YX5300_ESP32 mp3(Serial2, RX, TX);
+
+int mode = 0;
+char targetLetter = '?';
+bool waitingForScan = false;
+bool modeAudioPlaying = false;
+bool skipResume = false;
+
+// ================================================
+// ---------------- MODE 2 SCORE VARS -------------
+// ================================================
+
+int correctCount = 0;
+int wrongCount   = 0;
+int streakCount  = 0;
+int bestStreak   = 0;
+
+// ================================================
+// ---------------- MODE 3 SCORE VARS -------------
+// ================================================
+
+int m3TotalStars    = 0;   // accumulated stars across all words
+int m3WordMistakes  = 0;   // mistakes on current word (hidden during play)
+int m3PerfectStreak = 0;   // consecutive 3-star words
+
+// ================================================
+// ---------------- LETTER SHUFFLE ----------------
+// ================================================
+
+char letterPool[26];
+int poolIndex = 0;
+
+void shufflePool() {
+  for (int i = 0; i < 26; i++) letterPool[i] = 'A' + i;
+  for (int i = 25; i > 0; i--) {
+    int j = random(0, i + 1);
+    char tmp = letterPool[i];
+    letterPool[i] = letterPool[j];
+    letterPool[j] = tmp;
+  }
+  poolIndex = 0;
+}
+
+char randomLetter() {
+  if (poolIndex >= 26) shufflePool();
+  return letterPool[poolIndex++];
+}
+
+// ================================================
+// ---------------- LETTER MAP --------------------
+// ================================================
+
+char getLetter(String uid) {
+  if (uid == "D3 FC 7F E4") return 'A';
+  if (uid == "96 D8 B0 AA") return 'B';
+  if (uid == "39 09 A4 A6") return 'C';
+  if (uid == "AB D1 29 B7") return 'D';
+  if (uid == "66 DB 3C AA") return 'E';
+  if (uid == "C5 E7 19 BE") return 'F';
+  if (uid == "A8 10 56 AD") return 'G';
+  if (uid == "C5 1B 0C BE") return 'H';
+  if (uid == "85 18 18 BE") return 'I';
+  if (uid == "0B 2F 67 AA") return 'J';
+  if (uid == "F4 CF A9 BB") return 'K';
+  if (uid == "5B 11 F7 A9") return 'L';
+  if (uid == "29 E6 A0 A6") return 'M';
+  if (uid == "4B B1 78 A9") return 'N';
+  if (uid == "44 B0 0F BC") return 'O';
+  if (uid == "24 CB 64 BC") return 'P';
+  if (uid == "54 6A 82 BC") return 'Q';
+  if (uid == "8B 36 70 A9") return 'R';
+  if (uid == "FB 07 D1 B7") return 'S';
+  if (uid == "44 B2 B2 BC") return 'T';
+  if (uid == "7A A4 3B D5") return 'U';
+  if (uid == "2A 4F EB D1") return 'V';
+  if (uid == "15 2C 66 CA") return 'W';
+  if (uid == "04 2D 39 C7") return 'X';
+  if (uid == "84 A0 FA CB") return 'Y';
+  if (uid == "34 04 92 C7") return 'Z';
+  return '?';
+}
+
+// ================================================
+// ---------------- DISPLAY -----------------------
+// ================================================
+
+void showLetter(String text, uint16_t color) {
+  tft.fillScreen(TFT_BLACK);
+  tft.setFreeFont(&FreeSansBold24pt7b);
+  tft.setTextSize(5);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(color, TFT_BLACK);
+  tft.drawString(text, 240, 160, 1);
+}
+
+void showText(String text, uint16_t color) {
+  tft.fillScreen(TFT_BLACK);
+  tft.setFreeFont(&FreeSansBold24pt7b);
+  tft.setTextSize(2);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(color, TFT_BLACK);
+  tft.drawString(text, 240, 160, 1);
+}
+
+void showText2Lines(String line1, String line2, uint16_t color) {
+  tft.fillScreen(TFT_BLACK);
+  tft.setFreeFont(&FreeSansBold24pt7b);
+  tft.setTextSize(2);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(color, TFT_BLACK);
+  tft.drawString(line1, 240, 100, 1);
+  tft.drawString(line2, 240, 200, 1);
+}
+
+// ------------------------------------------------
+// Mode 2 score bar — top of screen
+// C:x  W:x  STK:x  BEST:x
+// ------------------------------------------------
+void drawScore() {
+  tft.setFreeFont(&FreeSansBold12pt7b);
+  tft.setTextSize(1);
+  tft.setTextDatum(TL_DATUM);
+
+  tft.setTextColor(TFT_GREEN, TFT_BLACK);
+  tft.drawString("C:" + String(correctCount), 6, 6, 1);
+
+  tft.setTextColor(TFT_RED, TFT_BLACK);
+  tft.drawString("W:" + String(wrongCount), 110, 6, 1);
+
+  if (streakCount >= 2) {
+    tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+    tft.drawString("STK:" + String(streakCount), 214, 6, 1);
+  }
+
+  // Fixed left-anchor so two-digit numbers never get clipped
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.drawString("BEST:" + String(bestStreak), 380, 6, 1);
+}
+
+// ------------------------------------------------
+// Mode 3 star bar — STARS:x top-left
+// ------------------------------------------------
+void drawStarBar() {
+  tft.setFreeFont(&FreeSansBold12pt7b);
+  tft.setTextSize(1);
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.drawString("STARS:" + String(m3TotalStars), 6, 6, 1);
+}
+
+// ------------------------------------------------
+// Mode 3 word result screen — shows +3 / +2 / +1
+// and PERFECT! / GREAT! / GOOD!
+// ------------------------------------------------
+void showStarResult(int stars) {
+  tft.fillScreen(TFT_BLACK);
+  tft.setFreeFont(&FreeSansBold24pt7b);
+  tft.setTextSize(2);
+  tft.setTextDatum(MC_DATUM);
+
+  // Big number e.g. "+3"
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.drawString("+" + String(stars), 240, 120, 1);
+
+  // Label below
+  tft.setTextSize(1);
+  if (stars == 3) {
+    tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+    tft.drawString("PERFECT!", 240, 200, 1);
+  } else if (stars == 2) {
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+    tft.drawString("GREAT!", 240, 200, 1);
+  } else {
+    tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    tft.drawString("GOOD!", 240, 200, 1);
+  }
+
+  delay(2500);
+}
+
+// ------------------------------------------------
+// Mode 3 perfect streak bonus screen
+// ------------------------------------------------
+void showPerfectStreak(int count) {
+  tft.fillScreen(TFT_BLACK);
+  tft.setFreeFont(&FreeSansBold24pt7b);
+  tft.setTextSize(2);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.drawString("AMAZING!", 240, 110, 1);
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.drawString(String(count) + " PERFECT IN A ROW!", 240, 200, 1);
+  delay(2500);
+}
+
+// ================================================
+// ---------------- TRACK HELPERS -----------------
+// ================================================
+
+int getTrack(char letter) {
+  if (letter >= 'A' && letter <= 'Z') return (letter - 'A') + 1;
+  return -1;
+}
+
+// ================================================
+// ---------------- BG MUSIC HELPERS --------------
+// ================================================
+
+void pauseBG() {
+  mp3.pause();
+  delay(200);
+}
+
+void resumeBG() {
+  mp3.playTrackInLoop(32);
+}
+
+// ================================================
+// ---------------- MODE AUDIO --------------------
+// ================================================
+
+void playModeSound(int m) {
+  modeAudioPlaying = true;
+  pauseBG();
+  if (m == 1) mp3.playTrack(29);
+  if (m == 2) mp3.playTrack(30);
+  if (m == 3) mp3.playTrack(31);
+  delay(4000);
+  resumeBG();
+  modeAudioPlaying = false;
+}
+
+// ================================================
+// ---------------- MODE 2 ROUND ------------------
+// ================================================
+
+void newRound() {
+  targetLetter = randomLetter();
+  waitingForScan = false;
+  showLetter(String(targetLetter), TFT_YELLOW);
+  drawScore();
+  delay(500);
+  if (!skipResume) pauseBG();
+  mp3.playTrack(getTrack(targetLetter));
+  delay(1500);
+  resumeBG();
+  skipResume = false;
+  waitingForScan = true;
+}
+
+// ================================================
+// ---------------- MODE 3 VARS -------------------
+// ================================================
+
+#define WORD_COUNT 17
+
+const char* wordList[WORD_COUNT] = {
+  "APPLE",   // index 0  → folder 33
+  "BALL",    // index 1  → folder 34
+  "CAT",     // index 2  → folder 35
+  "DOG",     // index 3  → folder 36
+  "EGG",     // index 4  → folder 37
+  "FISH",    // index 5  → folder 38
+  "GOAT",    // index 6  → folder 39
+  "HAT",     // index 7  → folder 40
+  "KITE",    // index 8  → folder 41
+  "LION",    // index 9  → folder 42
+  "MOON",    // index 10 → folder 43
+  "ORANGE",  // index 11 → folder 44
+  "PIG",     // index 12 → folder 45
+  "RAT",     // index 13 → folder 46
+  "SUN",     // index 14 → folder 47
+  "TOY",     // index 15 → folder 48
+  "ZEBRA"    // index 16 → folder 49
+};
+
+int getWordFolder(int wordIndex) {
+  return 33 + wordIndex;
+}
+
+int wordPool[WORD_COUNT];
+int wordPoolIndex = 0;
+int currentWordIndex = 0;
+int currentLetterPos = 0;
+bool wordDisplayed = false;
+
+void shuffleWordPool() {
+  for (int i = 0; i < WORD_COUNT; i++) wordPool[i] = i;
+  for (int i = WORD_COUNT - 1; i > 0; i--) {
+    int j = random(0, i + 1);
+    int tmp = wordPool[i];
+    wordPool[i] = wordPool[j];
+    wordPool[j] = tmp;
+  }
+  wordPoolIndex = 0;
+}
+
+int nextWordIndex() {
+  if (wordPoolIndex >= WORD_COUNT) shuffleWordPool();
+  return wordPool[wordPoolIndex++];
+}
+
+// ================================================
+// ---------------- WORD AUDIO --------------------
+// ================================================
+
+void playWordAudio(int wordIndex) {
+  mp3.playTrack(getWordFolder(wordIndex));
+  delay(2000);
+}
+
+// ================================================
+// ---------------- SHOW WORD PROGRESS ------------
+// ================================================
+
+void showWordProgress(const char* word, int correctSoFar) {
+  tft.fillScreen(TFT_BLACK);
+  tft.setFreeFont(&FreeSansBold24pt7b);
+  tft.setTextSize(2);
+  tft.setTextDatum(TL_DATUM);
+
+  int wordLen = strlen(word);
+  int totalW = 0;
+  for (int i = 0; i < wordLen; i++) {
+    char buf[2] = { word[i], '\0' };
+    totalW += tft.textWidth(buf) + 4;
+  }
+
+  int x = (480 - totalW) / 2;
+  int y = 140;
+
+  for (int i = 0; i < wordLen; i++) {
+    char buf[2] = { word[i], '\0' };
+    uint16_t col = (i < correctSoFar) ? TFT_GREEN : TFT_WHITE;
+    tft.setTextColor(col, TFT_BLACK);
+    tft.drawString(buf, x, y, 1);
+    x += tft.textWidth(buf) + 4;
+  }
+
+  drawStarBar();
+}
+
+// ================================================
+// ---------------- NEW WORD ----------------------
+// ================================================
+
+void newWord() {
+  currentWordIndex = nextWordIndex();
+  currentLetterPos = 0;
+  m3WordMistakes   = 0;
+  wordDisplayed    = false;
+
+  const char* word = wordList[currentWordIndex];
+  showText(String(word), TFT_WHITE);
+  drawStarBar();
+
+  pauseBG();
+  playWordAudio(currentWordIndex);
+  resumeBG();
+
+  wordDisplayed = true;
+}
+
+void restartWord() {
+  currentLetterPos = 0;
+  const char* word = wordList[currentWordIndex];
+  showText(String(word), TFT_WHITE);
+  drawStarBar();
+
+  pauseBG();
+  playWordAudio(currentWordIndex);
+  resumeBG();
+}
+
+// ================================================
+// ---------------- MODE 3 ------------------------
+// ================================================
+
+void mode3() {
+  if (modeAudioPlaying) return;
+  if (!wordDisplayed) return;
+  if (!rfid.PICC_IsNewCardPresent()) return;
+  if (!rfid.PICC_ReadCardSerial()) return;
+
+  String uid = "";
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 0x10) uid += "0";
+    uid += String(rfid.uid.uidByte[i], HEX);
+    if (i < rfid.uid.size - 1) uid += " ";
+  }
+  uid.toUpperCase();
+
+  char scannedLetter = getLetter(uid);
+  rfid.PICC_HaltA();
+  if (scannedLetter == '?') return;
+
+  const char* word = wordList[currentWordIndex];
+  char expectedLetter = word[currentLetterPos];
+
+  pauseBG();
+
+  if (scannedLetter == expectedLetter) {
+    // ---- CORRECT LETTER ----
+    currentLetterPos++;
+    showLetter(String(scannedLetter), TFT_GREEN);
+    drawStarBar();
+    mp3.playTrack(getTrack(scannedLetter));
+    delay(1100);
+
+    if (currentLetterPos == (int)strlen(word)) {
+      // ---- WORD COMPLETE — calculate stars ----
+      int stars;
+      if      (m3WordMistakes == 0) stars = 3;
+      else if (m3WordMistakes == 1) stars = 2;
+      else                          stars = 1;
+
+      m3TotalStars += stars;
+
+      // CORRECT screen
+      showText("CORRECT!", TFT_GREEN);
+      drawStarBar();
+      mp3.playTrack(27);
+      delay(2000);
+
+      // Reinforcement: say each letter
+      for (int i = 0; i < (int)strlen(word); i++) {
+        showLetter(String(word[i]), TFT_GREEN);
+        drawStarBar();
+        mp3.playTrack(getTrack(word[i]));
+        delay(1100);
+      }
+
+      // Reinforcement: say the full word
+      showText(String(word), TFT_GREEN);
+      drawStarBar();
+      playWordAudio(currentWordIndex);
+
+      // Star result screen (+3 PERFECT! etc.)
+      showStarResult(stars);
+
+      // Perfect streak check — show bonus at 3 in a row and beyond
+      if (stars == 3) {
+        m3PerfectStreak++;
+        if (m3PerfectStreak >= 3) {
+          showPerfectStreak(m3PerfectStreak);
+        }
+      } else {
+        m3PerfectStreak = 0;
+      }
+
+      resumeBG();
+      newWord();
+
+    } else {
+      // ---- MORE LETTERS REMAINING ----
+      showWordProgress(word, currentLetterPos);
+      resumeBG();
+    }
+
+  } else {
+    // ---- WRONG LETTER ----
+    m3WordMistakes++;   // hidden — only used for star calculation
+
+    showLetter(String(scannedLetter), TFT_RED);
+    drawStarBar();
+    mp3.playTrack(getTrack(scannedLetter));
+    delay(1500);
+    mp3.setVolume(20);
+    mp3.playTrack(28);
+    delay(1500);
+    mp3.setVolume(25);
+    showText("WRONG!", TFT_RED);
+    drawStarBar();
+    delay(1500);
+    resumeBG();
+    restartWord();
+  }
+}
+
+// ================================================
+// ---------------- BUTTONS -----------------------
+// ================================================
+
+void checkButtons() {
+  if (modeAudioPlaying) return;
+
+  if (digitalRead(K1) == LOW) {
+    mode = 1;
+    showText2Lines("LEARNING", "MODE", TFT_GREEN);
+    playModeSound(1);
+    delay(800);
+  }
+  if (digitalRead(K2) == LOW) {
+    mode = 2;
+    correctCount = 0;
+    wrongCount   = 0;
+    streakCount  = 0;
+    bestStreak   = 0;
+    showText2Lines("QUIZ", "MODE", TFT_CYAN);
+    playModeSound(2);
+    delay(800);
+    shufflePool();
+    newRound();
+  }
+  if (digitalRead(K3) == LOW) {
+    mode = 3;
+    m3TotalStars    = 0;
+    m3WordMistakes  = 0;
+    m3PerfectStreak = 0;
+    showText2Lines("SPELLING", "MODE", TFT_RED);
+    playModeSound(3);
+    delay(800);
+    shuffleWordPool();
+    newWord();
+  }
+}
+
+// ================================================
+// ---------------- MODE 1 ------------------------
+// ================================================
+
+void mode1() {
+  if (modeAudioPlaying) return;
+  if (!rfid.PICC_IsNewCardPresent()) return;
+  if (!rfid.PICC_ReadCardSerial()) return;
+
+  String uid = "";
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 0x10) uid += "0";
+    uid += String(rfid.uid.uidByte[i], HEX);
+    if (i < rfid.uid.size - 1) uid += " ";
+  }
+  uid.toUpperCase();
+
+  char letter = getLetter(uid);
+  if (letter != '?') {
+    showLetter(String(letter), TFT_CYAN);
+    pauseBG();
+    mp3.playTrack(getTrack(letter));
+    delay(1500);
+    resumeBG();
+  }
+
+  rfid.PICC_HaltA();
+}
+
+// ================================================
+// ---------------- MODE 2 ------------------------
+// ================================================
+
+void mode2() {
+  if (modeAudioPlaying) return;
+  if (!waitingForScan) return;
+  if (!rfid.PICC_IsNewCardPresent()) return;
+  if (!rfid.PICC_ReadCardSerial()) return;
+
+  String uid = "";
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 0x10) uid += "0";
+    uid += String(rfid.uid.uidByte[i], HEX);
+    if (i < rfid.uid.size - 1) uid += " ";
+  }
+  uid.toUpperCase();
+
+  char scannedLetter = getLetter(uid);
+  pauseBG();
+
+  if (scannedLetter == targetLetter && scannedLetter != '?') {
+    correctCount++;
+    streakCount++;
+    if (streakCount > bestStreak) bestStreak = streakCount;
+
+    showText("CORRECT!", TFT_GREEN);
+    drawScore();
+    mp3.playTrack(27);
+    delay(2000);
+
+  } else {
+    wrongCount++;
+    streakCount = 0;
+
+    showText("WRONG!", TFT_RED);
+    drawScore();
+    mp3.setVolume(20);
+    mp3.playTrack(28);
+    delay(1500);
+    mp3.setVolume(25);
+    delay(500);
+  }
+
+  delay(500);
+  waitingForScan = false;
+  rfid.PICC_HaltA();
+  skipResume = true;
+  newRound();
+}
+
+// ================================================
+// ---------------- SETUP -------------------------
+// ================================================
+
+void setup() {
+  Serial.begin(115200);
+  SPI.begin(18, 19, 23);
+  rfid.PCD_Init();
+  tft.init();
+  tft.setRotation(1);
+  pinMode(K1, INPUT_PULLUP);
+  pinMode(K2, INPUT_PULLUP);
+  pinMode(K3, INPUT_PULLUP);
+  Serial2.begin(9600, SERIAL_8N1, RX, TX);
+  mp3.setVolume(25);
+  randomSeed(millis());
+  shufflePool();
+  shuffleWordPool();
+  mp3.playTrackInLoop(32);
+  tft.fillScreen(TFT_BLACK);
+  tft.setFreeFont(&FreeSansBold12pt7b);
+  tft.setTextSize(2);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.drawString("SELECT MODE", 240, 160, 1);
+}
+
+// ================================================
+// ---------------- LOOP --------------------------
+// ================================================
+
+void loop() {
+  checkButtons();
+  if (mode == 1) mode1();
+  if (mode == 2) mode2();
+  if (mode == 3) mode3();
+}
